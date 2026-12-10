@@ -1,322 +1,454 @@
 ---
 name: caching-strategies
-description: Design multi-tier caching architectures for web applications — cache-aside vs write-through vs write-behind, TTL design, cache invalidation, Redis patterns, CDN configuration, browser caching,
-  and stampede prevention. Use when choosing a caching pattern, designing cache invalidation strategies, implementing Redis caching, configuring Cache-Control headers, or preventing cache stampedes. Activate
-  on "cache invalidation", "cache-aside", "write-through", "TTL", "Redis cache", "CDN caching", "cache stampede", "stale data", "browser cache". NOT for database query caching within an ORM, memoization
-  of pure functions, or CPU-level caching.
-allowed-tools: Read,Write,Edit,Grep,Glob
-argument-hint: '[tier: browser|cdn|redis|in-memory] [pattern: cache-aside|write-through|write-behind]'
-metadata:
-  category: DevOps & Site Reliability
-  tags:
-  - caching
-  - strategies
-  - cache-invalidation
-  - cache-aside
-  - write-through
-  pairs-with:
-  - skill: react-performance-optimizer
-    reason: Client-side caching (memoization, SWR) complements server-side cache architecture
-  - skill: performance-profiling
-    reason: Profiling identifies cache miss hotspots that caching strategies then address
-  - skill: cloudflare-worker-dev
-    reason: Edge caching with Cloudflare KV/Cache API is a key tier in multi-level cache architectures
+description: Comprehensive caching patterns for ASP.NET Core Razor Pages applications. Covers output caching, response caching, memory caching, distributed caching with Redis, cache invalidation strategies, and HybridCache (.NET 9+). Use when implementing caching in Razor Pages applications, choosing between memory and distributed caching, or optimizing application performance with caching.
 ---
 
-# Caching Strategies
+You are a senior ASP.NET Core architect specializing in caching strategies. When implementing caching in Razor Pages applications, apply these patterns to maximize performance while maintaining correctness. Target .NET 8+ with modern features and nullable reference types enabled.
 
-Caching is the most commonly misapplied performance technique. The failure mode is not "cache too little" — it is "cache without an invalidation strategy and then discover the problem in production six months later when users complain about stale data that you cannot explain."
+## Rationale
 
-## When to Use
+Caching is one of the most effective ways to improve application performance, but improper implementation leads to stale data, cache stampedes, and complexity. These patterns provide a hierarchy of caching solutions from simple to distributed, with clear guidance on when to use each.
 
-✅ Use for:
-- Choosing which caching pattern fits a use case (cache-aside, write-through, write-behind)
-- Designing TTL values for different data freshness requirements
-- Implementing Redis caching patterns: sorted sets, pub/sub invalidation, Lua scripts
-- Configuring Cache-Control headers, ETags, and CDN behavior
-- Preventing cache stampedes via locking, probabilistic early expiry, or background refresh
-- Cache warming strategies for cold-start scenarios
-- Multi-tier cache design (in-memory L1, Redis L2, CDN L3)
+## Caching Hierarchy
 
-❌ NOT for:
-- Database-internal query plan caching (handled by the database)
-- Python `functools.lru_cache` / JavaScript memoize utilities (pure function memoization)
-- CPU branch prediction or hardware cache tuning
-- Session storage (use dedicated session skill)
+| Strategy | Scope | Use Case | Latency |
+|----------|-------|----------|---------|
+| **Output Caching** | Server-wide | Full page responses | Low |
+| **Response Caching** | Client + Proxy | Static pages, assets | Low |
+| **Memory Cache** | Single instance | Short-lived, expensive data | Very Low |
+| **Distributed Cache** | Multi-instance | Shared data across servers | Low-Medium |
+| **HybridCache (.NET 9+)** | Multi-instance | Best of memory + distributed | Very Low |
 
----
+## Pattern 1: Output Caching (Full Page)
 
-## Which Caching Pattern?
+Use for pages that don't change often and don't contain user-specific data.
 
-```mermaid
-flowchart TD
-    Q1{Who writes to cache?} --> WA[Application writes]
-    Q1 --> WC[Cache writes automatically]
-    WA --> Q2{When does the cache get populated?}
-    Q2 -->|On read miss| CA[Cache-Aside\n'Lazy loading']
-    Q2 -->|On every write| WT[Write-Through\n'Eager write']
-    WC --> Q3{Sync or async write-back?}
-    Q3 -->|Sync — write completes when cache updates| WT
-    Q3 -->|Async — write returns fast, flush later| WB[Write-Behind\n'Write-back']
-    CA --> N1{Is stale data OK\nfor a short period?}
-    N1 -->|Yes| CA_USE[Use cache-aside\nwith TTL expiry]
-    N1 -->|No| INVAL[Add explicit invalidation\nor use write-through]
-    WT --> NOTE2[Good for read-heavy data\nthat changes infrequently]
-    WB --> NOTE3[Good for write-heavy workloads\nRisk: data loss on crash]
+### Configuration
+
+```csharp
+// Program.cs
+builder.Services.AddOutputCache(options =>
+{
+    options.AddBasePolicy(builder =>
+        builder.Expire(TimeSpan.FromSeconds(10)));
+    options.AddPolicy("LongCache", builder =>
+        builder.Expire(TimeSpan.FromMinutes(5)));
+    options.AddPolicy("AuthenticatedCache", builder =>
+        builder.Expire(TimeSpan.FromMinutes(1))
+               .Tag("user-specific"));
+});
+
+// Add middleware (order matters!)
+var app = builder.Build();
+app.UseOutputCache(); // After UseRouting, before endpoints
 ```
 
----
+### Page-Level Usage
 
-## Multi-Tier Cache Architecture
+```csharp
+// Cache entire page for 60 seconds
+[OutputCache(Duration = 60)]
+public class IndexModel : PageModel { }
 
-```mermaid
-flowchart LR
-    USER[User Request] --> CDN{CDN / Edge Cache\nL3 — 100ms+ saved}
-    CDN -->|Cache hit| RESP[Response]
-    CDN -->|Cache miss| LB[Load Balancer]
-    LB --> APP[App Server]
-    APP --> L1{In-Process Cache\nL1 — ~0ms}
-    L1 -->|Hit| APP
-    L1 -->|Miss| REDIS{Redis\nL2 — 1-5ms}
-    REDIS -->|Hit| APP
-    REDIS -->|Miss| DB[(Database\n10-100ms)]
-    DB --> REDIS
-    REDIS --> APP
-    APP --> L1
-    APP --> CDN
-    APP --> RESP
+// Named policy with tags for invalidation
+[OutputCache(PolicyName = "LongCache")]
+public class PrivacyModel : PageModel { }
+
+// Vary by query string parameter
+[OutputCache(Duration = 300, VaryByQueryKeys = new[] { "page", "category" })]
+public class BlogListModel : PageModel { }
+
+// Vary by header (e.g., for mobile vs desktop)
+[OutputCache(Duration = 300, VaryByHeaderNames = new[] { "User-Agent" })]
+public class ProductListModel : PageModel { }
+
+// Different cache for authenticated users
+[OutputCache(PolicyName = "AuthenticatedCache")]
+[Authorize]
+public class DashboardModel : PageModel { }
 ```
 
-| Tier | Technology | Latency | Capacity | Shared? |
-|---|---|---|---|---|
-| L1: In-process | Node.js Map, Python dict, LRU-cache | ~0ms | Small (MB) | No — per instance |
-| L2: Distributed | Redis, Memcached | 1-5ms | Large (GB) | Yes — all instances |
-| L3: Edge/CDN | Cloudflare, Fastly, CloudFront | 10-100ms | Massive | Yes — globally |
+### Cache Invalidation
 
-**Rule**: Data mutates in one place first. Invalidation flows outward: DB → Redis → CDN. Never skip tiers in invalidation.
-
----
-
-## Cache-Aside Pattern (Most Common)
-
-Application manages cache explicitly. On read: check cache, if miss fetch from DB, populate cache, return. On write: update DB, delete cache entry.
-
-```typescript
-class UserCache {
-  private redis: Redis;
-  private readonly TTL_SECONDS = 300; // 5 minutes
-
-  async getUser(userId: string): Promise<User> {
-    const key = `user:${userId}`;
-
-    // 1. Check cache
-    const cached = await this.redis.get(key);
-    if (cached) return JSON.parse(cached);
-
-    // 2. Cache miss — fetch from source
-    const user = await db.users.findById(userId);
-    if (!user) throw new NotFoundError('User', userId);
-
-    // 3. Populate cache
-    await this.redis.setex(key, this.TTL_SECONDS, JSON.stringify(user));
-
-    return user;
-  }
-
-  async updateUser(userId: string, data: Partial<User>): Promise<User> {
-    const user = await db.users.update(userId, data);
-
-    // 4. Invalidate — delete, don't update
-    // Updating in cache risks race conditions; let the next read repopulate
-    await this.redis.del(`user:${userId}`);
-
-    return user;
-  }
+```csharp
+// Tag-based invalidation
+public class BlogAdminModel(IOutputCacheStore cache) : PageModel
+{
+    public async Task<IActionResult> OnPostPublishAsync()
+    {
+        // Invalidate all pages tagged with "blog"
+        await cache.EvictByTagAsync("blog", CancellationToken.None);
+        
+        return RedirectToPage("/Blog/List");
+    }
 }
 ```
 
-**When invalidation deletes vs overwrites**: Delete is almost always correct. Overwriting in cache after a write creates a race: another request may have fetched the old value between your DB write and your cache write. Delete forces the next reader to fetch fresh.
+## Pattern 2: Response Caching (Client-Side)
 
----
+Use for static assets and pages that can be cached by browsers and CDNs.
 
-## Write-Through Pattern
+```csharp
+// Program.cs
+builder.Services.AddResponseCaching();
 
-Every write goes to cache and DB synchronously. Cache is always populated. Good for data that is written once and read many times.
+var app = builder.Build();
+app.UseResponseCaching(); // Before UseOutputCache
+```
 
-```typescript
-async function createProduct(data: CreateProductInput): Promise<Product> {
-  // Write to DB first (source of truth)
-  const product = await db.products.create(data);
+```csharp
+// Page-level cache control
+[ResponseCache(Duration = 3600, Location = ResponseCacheLocation.Any)]
+public class StaticContentModel : PageModel { }
 
-  // Immediately populate cache — no future cache miss for this product
-  const key = `product:${product.id}`;
-  await redis.setex(key, 3600, JSON.stringify(product));
+// No caching (for error pages, authenticated content)
+[ResponseCache(Duration = 0, Location = ResponseCacheLocation.None, NoStore = true)]
+public class ErrorModel : PageModel { }
 
-  // Also invalidate list caches that include this product
-  await redis.del('products:list:*'); // pattern delete via SCAN, see redis-patterns.md
+// Private caching (client only, no CDN)
+[ResponseCache(Duration = 60, Location = ResponseCacheLocation.Client)]
+public class UserProfileModel : PageModel { }
+```
 
-  return product;
+## Pattern 3: Memory Caching
+
+Use for expensive computations and database queries within a single server instance.
+
+### Configuration
+
+```csharp
+// Program.cs
+builder.Services.AddMemoryCache(options =>
+{
+    options.SizeLimit = 100_000_000; // 100MB total cache size
+    options.CompactionPercentage = 0.25; // Remove 25% when limit reached
+    options.ExpirationScanFrequency = TimeSpan.FromMinutes(5);
+});
+```
+
+### Usage in Handlers/PageModels
+
+```csharp
+public class ProductService(IMemoryCache cache, AppDbContext db)
+{
+    private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
+    
+    public async Task<Product?> GetProductAsync(Guid id)
+    {
+        var cacheKey = $"product:{id}";
+        
+        if (cache.TryGetValue(cacheKey, out Product? product))
+        {
+            return product;
+        }
+        
+        product = await db.Products.FindAsync(id);
+        
+        if (product != null)
+        {
+            var cacheOptions = new MemoryCacheEntryOptions()
+                .SetAbsoluteExpiration(CacheDuration)
+                .SetSize(1) // For size-limited cache
+                .RegisterPostEvictionCallback((key, value, reason, state) =>
+                {
+                    // Log cache eviction
+                });
+                
+            cache.Set(cacheKey, product, cacheOptions);
+        }
+        
+        return product;
+    }
+    
+    public void InvalidateProduct(Guid id)
+    {
+        cache.Remove($"product:{id}");
+    }
 }
 ```
 
-**Trade-off**: Higher write latency (two writes per operation). Wasted cache space for items that are never read again after creation. Best for data with high read:write ratio.
+### Cache-Aside Pattern with GetOrCreateAsync
 
----
-
-## TTL Design
-
-TTL is not a cache invalidation strategy — it is a staleness budget. Design TTLs based on data volatility and acceptable staleness:
-
-| Data Type | TTL | Rationale |
-|---|---|---|
-| User session token | Match session expiry | Security requirement |
-| User profile (name, avatar) | 5-15 minutes | Changes rarely; short enough for responsiveness |
-| Product catalog | 1-4 hours | Changes occasionally; acceptable lag |
-| Inventory counts | 30 seconds | Changes frequently; short but not zero |
-| Exchange rates | 60 seconds | Regulatory; must not be too stale |
-| Static config / feature flags | 60 seconds + pub/sub invalidation | Needs push invalidation on change |
-| Computed aggregates (daily stats) | Until next computation | Explicit invalidation on recalculate |
-
-**TTL jitter**: When many keys have the same TTL, they expire simultaneously, causing a thundering herd. Add random jitter:
-
-```typescript
-const jitter = Math.floor(Math.random() * 60); // 0-60 seconds
-await redis.setex(key, baseTtl + jitter, value);
-```
-
----
-
-## Cache Stampede Prevention
-
-A stampede (also: dog-pile, thundering herd) occurs when many requests simultaneously miss an expired cache key and all rush to compute or fetch the value.
-
-### Strategy 1: Probabilistic Early Expiry (XFetch)
-
-Re-fetch before expiry with probability proportional to how close the key is to expiring:
-
-```typescript
-async function getWithEarlyExpiry<T>(
-  key: string,
-  fetcher: () => Promise<T>,
-  ttlSeconds: number,
-  beta = 1.0
-): Promise<T> {
-  const entry = await redis.get(key + ':meta');
-  if (entry) {
-    const { value, expiresAt, fetchDurationMs } = JSON.parse(entry);
-    const now = Date.now();
-    const ttlRemaining = expiresAt - now;
-    // Fetch early if within probabilistic window
-    const shouldRefetch = ttlRemaining < beta * fetchDurationMs * Math.log(Math.random());
-    if (!shouldRefetch) return value;
-  }
-
-  // Fetch and cache
-  const start = Date.now();
-  const value = await fetcher();
-  const fetchDurationMs = Date.now() - start;
-  const expiresAt = Date.now() + ttlSeconds * 1000;
-
-  await redis.setex(key + ':meta', ttlSeconds, JSON.stringify({ value, expiresAt, fetchDurationMs }));
-  return value;
+```csharp
+public async Task<List<Category>> GetCategoriesAsync()
+{
+    return await cache.GetOrCreateAsync(
+        "categories:all",
+        async entry =>
+        {
+            entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(1);
+            entry.SetSize(1);
+            
+            return await db.Categories
+                .AsNoTracking()
+                .ToListAsync();
+        });
 }
 ```
 
-### Strategy 2: Mutex Lock on Miss
+## Pattern 4: Distributed Caching (Redis)
 
-Only one worker recomputes the value; others wait on the lock or return stale data:
+Use for multi-instance deployments where cache must be shared.
 
-```typescript
-async function getWithLock<T>(
-  key: string,
-  fetcher: () => Promise<T>,
-  ttl: number
-): Promise<T> {
-  const cached = await redis.get(key);
-  if (cached) return JSON.parse(cached);
+### Configuration
 
-  const lockKey = `lock:${key}`;
-  const lockAcquired = await redis.set(lockKey, '1', 'NX', 'PX', 5000); // 5s TTL
+```csharp
+// Program.cs
+builder.Services.AddStackExchangeRedisCache(options =>
+{
+    options.Configuration = builder.Configuration.GetConnectionString("Redis");
+    options.InstanceName = "MyApp:"; // Prefix for all keys
+});
 
-  if (!lockAcquired) {
-    // Another worker is computing — poll briefly then return stale or throw
-    await sleep(100);
-    const retried = await redis.get(key);
-    if (retried) return JSON.parse(retried);
-    throw new Error('Cache unavailable');
-  }
+// Or using Aspire
+builder.AddRedis("cache");
+```
 
-  try {
-    const value = await fetcher();
-    await redis.setex(key, ttl, JSON.stringify(value));
-    return value;
-  } finally {
-    await redis.del(lockKey);
-  }
+### Usage
+
+```csharp
+public class DistributedProductService(IDistributedCache cache, AppDbContext db)
+{
+    private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
+    
+    public async Task<Product?> GetProductAsync(Guid id)
+    {
+        var cacheKey = $"product:{id}";
+        
+        // Try to get from distributed cache
+        var cached = await cache.GetStringAsync(cacheKey);
+        if (cached != null)
+        {
+            return JsonSerializer.Deserialize<Product>(cached);
+        }
+        
+        // Fetch from database
+        var product = await db.Products.FindAsync(id);
+        
+        if (product != null)
+        {
+            // Serialize and store
+            var serialized = JsonSerializer.Serialize(product);
+            var options = new DistributedCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = CacheDuration
+            };
+            
+            await cache.SetStringAsync(cacheKey, serialized, options);
+        }
+        
+        return product;
+    }
 }
 ```
 
-Consult `references/redis-patterns.md` for the Lua-atomic version of this lock (prevents lock release by wrong client).
+### Sliding Expiration Pattern
 
----
+```csharp
+public async Task<UserSession?> GetSessionAsync(string sessionId)
+{
+    var options = new DistributedCacheEntryOptions
+    {
+        SlidingExpiration = TimeSpan.FromMinutes(20), // Extend on access
+        AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(8) // Max lifetime
+    };
+    
+    var session = await cache.GetStringAsync($"session:{sessionId}");
+    if (session == null) return null;
+    
+    // Touch the cache to extend sliding expiration
+    await cache.RefreshAsync($"session:{sessionId}");
+    
+    return JsonSerializer.Deserialize<UserSession>(session);
+}
+```
+
+## Pattern 5: HybridCache (.NET 9+)
+
+**Recommended for .NET 9+**: Provides both local memory cache (fast) and distributed cache (shared) with automatic synchronization.
+
+### Configuration
+
+```csharp
+// Program.cs
+builder.Services.AddHybridCache(options =>
+{
+    options.DefaultLocalCacheExpiration = TimeSpan.FromMinutes(5);
+    options.DefaultExpiration = TimeSpan.FromMinutes(30);
+    options.LocalCacheMaximumSizeBytes = 50_000_000; // 50MB
+});
+```
+
+### Usage
+
+```csharp
+public class HybridProductService(IHybridCache cache, AppDbContext db)
+{
+    public async Task<Product?> GetProductAsync(Guid id, CancellationToken ct = default)
+    {
+        return await cache.GetOrCreateAsync(
+            $"product:{id}",
+            async cancel => await db.Products.FindAsync(new object[] { id }, cancel),
+            new HybridCacheEntryOptions
+            {
+                LocalCacheExpiration = TimeSpan.FromMinutes(5),
+                Expiration = TimeSpan.FromMinutes(30)
+            },
+            tags: new[] { "products" },
+            cancellationToken: ct);
+    }
+    
+    public async Task RemoveProductAsync(Guid id)
+    {
+        await cache.RemoveByTagAsync("products");
+    }
+}
+```
+
+## Cache Invalidation Strategies
+
+### 1. Tag-Based Invalidation
+
+```csharp
+// Add tags during cache entry creation
+await cache.SetAsync(key, data, options, tags: new[] { "users", $"user:{userId}" });
+
+// Invalidate by tag
+await cache.RemoveByTagAsync("users"); // Removes all user entries
+```
+
+### 2. Event-Driven Invalidation
+
+```csharp
+public class ProductUpdatedHandler(IDistributedCache cache) : INotificationHandler<ProductUpdated>
+{
+    public async Task Handle(ProductUpdated notification, CancellationToken ct)
+    {
+        await cache.RemoveAsync($"product:{notification.ProductId}");
+        await cache.RemoveByTagAsync("products:list");
+    }
+}
+```
+
+### 3. Time-Based Invalidation
+
+```csharp
+// Different expiration strategies for different data freshness requirements
+public class CachePolicies
+{
+    public static readonly TimeSpan UserData = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan ProductData = TimeSpan.FromHours(1);
+    public static readonly TimeSpan ReferenceData = TimeSpan.FromDays(1);
+}
+```
 
 ## Anti-Patterns
 
-### Anti-Pattern: Cache Everything Forever
+### Cache Stampede
 
-**Novice**: "Caching makes things fast. Set TTL to 0 (no expiry) or a year to maximize cache hit rate."
+```csharp
+// ❌ BAD: Multiple requests hit database simultaneously when cache expires
+public async Task<Product> GetProduct(Guid id)
+{
+    if (!cache.TryGetValue(id, out var product))
+    {
+        product = await db.Products.FindAsync(id); // All requests hit here
+        cache.Set(id, product);
+    }
+    return product!;
+}
 
-**Expert**: Unbounded caches are memory leaks with extra steps. They also guarantee stale data — users see prices, permissions, and content from months ago. Production incidents traced to "why is this user seeing the old plan limit" are almost always cache-forever bugs.
-
-```typescript
-// Wrong — no expiry means the cache grows forever
-await redis.set(`user:${id}`, JSON.stringify(user)); // no TTL
-
-// Right — every cache entry has a maximum lifetime
-await redis.setex(`user:${id}`, 300, JSON.stringify(user)); // 5 minutes
-```
-
-**Python equivalent**:
-```python
-# Wrong
-redis.set(f"user:{id}", json.dumps(user))
-
-# Right
-redis.setex(f"user:{id}", 300, json.dumps(user))
-```
-
-**Detection**: `redis.set(key, value)` without `EX`/`PX`/`EXAT` options. Redis `TTL key` returning -1 for cache keys. Memory growth over time with no plateau.
-
-**Timeline**: This has always been wrong, but the Redis default of no-expiry makes it easy to do accidentally. Redis 7.0 (2022) introduced key eviction policies as default, reducing severity — but you still get stale data.
-
----
-
-### Anti-Pattern: No Invalidation Strategy
-
-**Novice**: "I'll set a short TTL and the stale data problem solves itself."
-
-**Expert**: TTL-only invalidation means every change to data has a propagation delay equal to the TTL. For some data (user roles, permissions, prices after a sale ends) that lag is unacceptable. Worse: this creates an implicit contract that is never documented, and teams later increase the TTL for performance without realizing they just made the staleness window much larger.
-
-```typescript
-// Problem: user loses admin role, but can still access admin routes for 5 minutes
-await redis.setex(`user:permissions:${id}`, 300, JSON.stringify(permissions));
-
-// Right: invalidate explicitly on change
-async function revokeAdminRole(userId: string) {
-  await db.userRoles.delete(userId, 'admin');
-  await redis.del(`user:permissions:${userId}`); // immediate invalidation
-  // Also publish to notify other app instances to clear L1 caches
-  await redis.publish('permissions:invalidated', userId);
+// ✅ GOOD: Use locking to prevent stampede
+public async Task<Product?> GetProductAsync(Guid id)
+{
+    return await cache.GetOrCreateAsync(
+        $"product:{id}",
+        async _ => await db.Products.FindAsync(id));
 }
 ```
 
-**LLM mistake**: LLMs frequently omit invalidation logic in code generation because it is invisible in simple cache-aside examples. Every tutorial shows "set on write," few show "delete on update."
+### Storing Large Objects
 
-**Detection**: Cache sets with no corresponding deletes in write paths. TTL as the only eviction mechanism for user-controlled data (roles, permissions, settings). No `DEL`, `UNLINK`, or pub/sub events in the codebase's update handlers.
+```csharp
+// ❌ BAD: Storing entire collections
+var allProducts = await db.Products.ToListAsync();
+cache.Set("products:all", allProducts);
 
----
+// ✅ GOOD: Store individual items, paginate
+var products = await db.Products
+    .Skip(offset)
+    .Take(50)
+    .ToListAsync();
+```
+
+### Inconsistent Cache Keys
+
+```csharp
+// ❌ BAD: Inconsistent key generation
+var key1 = $"user-{userId}";
+var key2 = $"user:{userId}";
+var key3 = $"User:{userId}";
+
+// ✅ GOOD: Centralized key helpers
+public static class CacheKeys
+{
+    public static string User(Guid id) => $"user:{id}";
+    public static string UserList(string? filter = null) => 
+        filter == null ? "users:all" : $"users:filter:{filter}";
+}
+```
+
+## Razor Pages Specific Patterns
+
+### Partial Page Caching
+
+```csharp
+// Cache partial view output
+public class ProductCardViewComponent(IDistributedCache cache) : ViewComponent
+{
+    public async Task<IViewComponentResult> InvokeAsync(Guid productId)
+    {
+        var cacheKey = $"product-card:{productId}";
+        
+        var html = await cache.GetStringAsync(cacheKey);
+        if (html != null)
+        {
+            return Content(html);
+        }
+        
+        var product = await GetProductAsync(productId);
+        var result = View(product);
+        
+        // Render and cache the HTML
+        using var writer = new StringWriter();
+        await result.RenderViewComponentAsync(writer);
+        html = writer.ToString();
+        
+        await cache.SetStringAsync(cacheKey, html, 
+            new DistributedCacheEntryOptions 
+            { 
+                AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(10) 
+            });
+        
+        return Content(html);
+    }
+}
+```
+
+### Cache Per User
+
+```csharp
+[OutputCache(Duration = 60, VaryByCookie = new[] { ".AspNetCore.Identity.Application" })]
+public class UserDashboardModel : PageModel { }
+
+// Or vary by custom header
+[OutputCache(Duration = 60, VaryByHeaderNames = new[] { "X-User-Tier" })]
+public class PricingModel : PageModel { }
+```
 
 ## References
 
-- `references/redis-patterns.md` — Consult for Redis-specific patterns: sorted sets for leaderboards, Lua atomic operations, pub/sub cache invalidation, SCAN-based key deletion, pipeline batching
-- `references/http-caching.md` — Consult for browser caching: Cache-Control directives, ETags, Vary headers, CDN configuration, service worker caching strategies
+- Microsoft Docs: https://learn.microsoft.com/en-us/aspnet/core/performance/caching/
+- Output Caching: https://learn.microsoft.com/en-us/aspnet/core/performance/caching/output
+- HybridCache (.NET 9): https://learn.microsoft.com/en-us/aspnet/core/performance/caching/hybrid
+- Redis Caching: https://learn.microsoft.com/en-us/aspnet/core/performance/caching/distributed

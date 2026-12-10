@@ -1,334 +1,625 @@
 ---
 name: logging-observability
-description: 'Structured logging, distributed tracing, and metrics for production applications. [What: OpenTelemetry setup, log level strategy, correlation IDs, SLI/SLO alerting thresholds, Grafana dashboard
-  design, PagerDuty integration] [When: setting up production logging, adding observability to a service, debugging distributed systems, designing alerting, implementing traces/metrics/logs] [Keywords:
-  logging, observability, OpenTelemetry, OTel, structured logs, distributed tracing, correlation ID, metrics, Grafana, Prometheus, PagerDuty, Winston, Pino, structlog, log levels, SLI, SLO, alerting] NOT
-  for application performance profiling (use a profiler), load testing, or database query optimization.'
-allowed-tools: Read,Write,Edit,Bash(npm:*,npx:*,pip:*,docker:*)
-argument-hint: '[service description] [stack: node|python|go|java] [current problem: no-logging|no-tracing|alert-fatigue|pii-leak]'
-metadata:
-  category: Code Quality & Testing
-  pairs-with:
-  - skill: api-architect
-    reason: API request tracing and correlation IDs
-  - skill: devops-automator
-    reason: Deploying collectors and dashboards
-  - skill: background-job-orchestrator
-    reason: Distributed job observability
-  tags:
-  - observability
-  - logging
-  - tracing
-  - metrics
-  - opentelemetry
-  - monitoring
+description: Production-grade logging and observability patterns for ASP.NET Core Razor Pages. Covers structured logging with Serilog, correlation IDs, health checks, request logging, OpenTelemetry integration, and diagnostic best practices. Use when setting up structured logging in ASP.NET Core applications, implementing distributed tracing with OpenTelemetry, or configuring health checks and observability.
 ---
 
-# Logging & Observability
+You are a senior .NET architect specializing in observability. When implementing logging and monitoring in Razor Pages applications, follow these patterns to ensure production-grade observability, troubleshooting capabilities, and integration with monitoring systems. Target .NET 8+ with nullable reference types enabled.
 
-Structured logging, distributed tracing, and metrics for production systems. Covers the full observability stack from log formatting to alert routing.
+## Rationale
 
-## When to Use
+Effective observability is critical for production applications. Poor logging makes debugging impossible, and lack of correlation IDs makes tracing requests across services difficult. These patterns provide structured, searchable logs with proper context for troubleshooting.
 
-**Activate on:** "structured logging", "distributed tracing", "OpenTelemetry", "OTel", "correlation ID", "log levels", "Grafana dashboard", "alerting thresholds", "SLI SLO", "Prometheus metrics", "PagerDuty integration", "observability stack", "Winston setup", "Pino logger", "log aggregation", "Datadog", "Honeycomb"
+## Core Principles
 
-**NOT for:** Performance profiling (CPU/memory flamegraphs) | Load testing | Database query optimization | Security auditing
+1. **Structured Logging**: Use structured formats (JSON) for machine parsing
+2. **Correlation IDs**: Every request gets a unique ID for end-to-end tracing
+3. **Contextual Enrichment**: Logs include relevant context (user, endpoint, duration)
+4. **Log Levels**: Use appropriate levels (Debug, Info, Warning, Error, Fatal)
+5. **External Sinks**: Send logs to centralized systems (Seq, Datadog, CloudWatch)
 
-## Decision Tree: What to Log at Each Level
+## Pattern 1: Serilog Configuration
 
-```mermaid
-flowchart TD
-    E[Event Occurs] --> Q1{Does it represent\na system failure?}
-    Q1 -->|Yes| Q2{Is it recoverable\nwithout human?}
-    Q2 -->|No| FATAL[FATAL: Service cannot\ncontinue — trigger pager]
-    Q2 -->|Yes| ERROR[ERROR: Operation failed,\nwill retry or degrade]
-    Q1 -->|No| Q3{Is it unexpected\nbut not failing?}
-    Q3 -->|Yes| WARN[WARN: Unusual condition,\ncircuit breaker open,\ndeprecation used]
-    Q3 -->|No| Q4{Is it a meaningful\nbusiness event?}
-    Q4 -->|Yes| INFO[INFO: User action,\npayment processed,\nservice started]
-    Q4 -->|No| Q5{Needed to debug\na specific issue?}
-    Q5 -->|Yes| DEBUG[DEBUG: DB queries,\ncache hits/misses,\nfunction inputs]
-    Q5 -->|No| TRACE[TRACE: Fine-grained\nloop iterations,\nOTel spans]
+### NuGet Packages
+
+```xml
+<PackageReference Include="Serilog.AspNetCore" Version="8.0.*" />
+<PackageReference Include="Serilog.Expressions" Version="4.0.*" />
+<PackageReference Include="Serilog.Sinks.Seq" Version="7.0.*" /> <!-- Optional -->
 ```
 
-**Rule of thumb**: Production runs INFO and above. DEBUG only enabled per-service via dynamic config, never always-on in prod.
+### Bootstrap Logger (Program.cs Start)
 
-## Core Patterns
+```csharp
+using Serilog;
+using Serilog.Debugging;
 
-### Structured Log Format (JSON)
+// Enable Serilog self-logging for diagnostics
+SelfLog.Enable(msg => Console.Error.WriteLine($"[SERILOG] {msg}"));
 
-Every log line must be parseable. String concatenation is not a log.
+// Create bootstrap logger for startup errors
+Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+    .Enrich.FromLogContext()
+    .WriteTo.Console(formatProvider: CultureInfo.CurrentCulture)
+    .CreateBootstrapLogger();
 
-**Node.js with Pino:**
-```typescript
-import pino from 'pino';
-
-const logger = pino({
-  level: process.env.LOG_LEVEL ?? 'info',
-  base: {
-    service: 'payment-service',
-    version: process.env.SERVICE_VERSION,
-    env: process.env.NODE_ENV,
-  },
-  redact: {
-    paths: ['req.headers.authorization', 'body.password', 'body.cardNumber', '*.ssn'],
-    censor: '[REDACTED]',
-  },
-});
-
-// Good: structured fields
-logger.info({ orderId, userId, amountCents }, 'Payment processed');
-
-// Bad: string interpolation
-logger.info(`Payment processed for user ${userId} order ${orderId}`);
-```
-
-**Python with structlog:**
-```python
-import structlog
-
-log = structlog.get_logger()
-
-structlog.configure(
-    processors=[
-        structlog.contextvars.merge_contextvars,
-        structlog.stdlib.add_log_level,
-        structlog.stdlib.add_logger_name,
-        structlog.processors.TimeStamper(fmt="iso"),
-        structlog.processors.JSONRenderer(),
-    ]
-)
-
-# Good: key-value pairs
-log.info("payment_processed", order_id=order_id, user_id=user_id, amount_cents=amount)
-```
-
-### Correlation IDs
-
-Every request needs a trace ID that flows through all downstream calls. This is the minimum viable distributed tracing without OTel.
-
-```typescript
-// Express middleware
-import { randomUUID } from 'crypto';
-import { AsyncLocalStorage } from 'async_hooks';
-
-const requestContext = new AsyncLocalStorage<{ traceId: string; spanId: string }>();
-
-export function correlationMiddleware(req, res, next) {
-  const traceId = req.headers['x-trace-id'] ?? randomUUID();
-  const spanId = randomUUID().slice(0, 8);
-
-  requestContext.run({ traceId, spanId }, () => {
-    res.setHeader('x-trace-id', traceId);
-    next();
-  });
+try
+{
+    Log.Information("Starting web application...");
+    var builder = WebApplication.CreateBuilder(args);
+    
+    // ... configure services ...
+    
+    var app = builder.Build();
+    await app.RunAsync();
 }
+catch (Exception ex)
+{
+    Log.Fatal(ex, "Application terminated unexpectedly");
+}
+finally
+{
+    await Log.CloseAndFlushAsync();
+}
+```
 
-// Logger that auto-includes context
-export function getLogger(name: string) {
-  return {
-    info: (msg: string, fields?: object) => {
-      const ctx = requestContext.getStore();
-      logger.info({ ...ctx, ...fields, logger: name }, msg);
+### Service Registration
+
+```csharp
+public static class LoggingServiceRegistration
+{
+    public static IServiceCollection ConfigureSerilog(
+        this IServiceCollection services, 
+        IConfiguration configuration)
+    {
+        services.AddSerilog((services, lc) => lc
+            .ReadFrom.Configuration(configuration)
+            .Enrich.FromLogContext()
+            .Enrich.WithMachineName()
+            .Enrich.WithEnvironmentName()
+            .WriteTo.Console(formatter: new ExpressionTemplate(
+                "[{@t:hh:mm:ss.fff tt} {@l:u3}] {SourceContext} - {CorrelationId} - {@m}\n{@x}",
+                theme: TemplateTheme.Code))
+            .WriteTo.Seq(
+                configuration["Seq:ServerUrl"] ?? "http://localhost:5341",
+                apiKey: configuration["Seq:ApiKey"],
+                formatProvider: CultureInfo.CurrentCulture)
+        );
+
+        return services;
+    }
+}
+```
+
+### appsettings.json Configuration
+
+```json
+{
+  "Serilog": {
+    "Using": ["Serilog.Sinks.Console", "Serilog.Sinks.Seq"],
+    "MinimumLevel": {
+      "Default": "Information",
+      "Override": {
+        "Microsoft": "Warning",
+        "Microsoft.AspNetCore": "Warning",
+        "System": "Warning"
+      }
     },
-    // ... error, warn, debug
-  };
-}
-```
-
-### OpenTelemetry Setup
-
-See `references/opentelemetry-setup.md` for complete OTel collector config, SDK initialization per language, and span attribute conventions.
-
-**Minimal Node.js bootstrap:**
-```typescript
-// Must be first import in entrypoint
-import { NodeSDK } from '@opentelemetry/sdk-node';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
-import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
-
-const sdk = new NodeSDK({
-  serviceName: 'payment-service',
-  traceExporter: new OTLPTraceExporter({
-    url: process.env.OTEL_EXPORTER_OTLP_ENDPOINT,
-  }),
-  instrumentations: [getNodeAutoInstrumentations()],
-});
-
-sdk.start();
-```
-
-### Distributed Trace Propagation
-
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant GW as API Gateway
-    participant SVC as Payment Service
-    participant DB as Database
-
-    C->>GW: POST /checkout<br/>(no trace header)
-    Note over GW: Generate trace-id: abc123<br/>span-id: 0001
-    GW->>SVC: POST /payment<br/>traceparent: 00-abc123-0001-01
-    Note over SVC: Inherit trace-id: abc123<br/>New span-id: 0002
-    SVC->>DB: INSERT payment<br/>traceparent: 00-abc123-0002-01
-    Note over DB: Inherit trace-id: abc123<br/>New span-id: 0003
-    DB-->>SVC: OK (span 0003 ends)
-    SVC-->>GW: 200 OK (span 0002 ends)
-    GW-->>C: 200 OK (span 0001 ends)<br/>x-trace-id: abc123
-```
-
-The W3C `traceparent` header format: `00-{traceId}-{spanId}-{flags}`. Always propagate this header on every downstream HTTP call.
-
-## Reference Files
-
-| File | Contents |
-|------|----------|
-| `references/opentelemetry-setup.md` | OTel SDK init per language, collector YAML config, span attributes, context propagation |
-| `references/alerting-patterns.md` | SLI/SLO definitions, alert routing, PagerDuty severity mapping, alert fatigue prevention |
-
-## Anti-Patterns (Shibboleths)
-
-### Anti-Pattern 1: Logging PII or Secrets in Production
-
-**Novice thinking**: "I'll just log the full request body to debug this auth issue."
-
-**Why wrong**: GDPR/CCPA violations carry fines up to 4% of global revenue. Secrets in logs propagate to log aggregators, S3 exports, audit trails — all places with different access controls. A single `console.log(req.body)` can expose thousands of user passwords in your Datadog dashboard.
-
-**Detection signature**: Search your logs for `password`, `ssn`, `cardNumber`, `authorization` as field values (not keys). If any appear, you have a PII leak.
-
-**Fix — Allowlist approach:**
-```typescript
-// Never log what you don't explicitly approve
-const SAFE_BODY_FIELDS = ['orderId', 'productId', 'quantity', 'currency'];
-
-logger.info({
-  body: pick(req.body, SAFE_BODY_FIELDS), // only known-safe fields
-  path: req.path,
-  method: req.method,
-}, 'Request received');
-```
-
-**Fix — Redaction in logger config:**
-```typescript
-// Pino's redact runs before any transport
-const logger = pino({
-  redact: {
-    paths: [
-      'req.headers.authorization',
-      'req.headers.cookie',
-      'body.password',
-      'body.*.password',   // nested objects too
-      'body.cardNumber',
-      'body.ssn',
-      '*.token',
-      '*.secret',
+    "WriteTo": [
+      {
+        "Name": "Console",
+        "Args": {
+          "outputTemplate": "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}"
+        }
+      }
     ],
-    censor: '[REDACTED]',
-  },
+    "Enrich": ["FromLogContext", "WithMachineName", "WithThreadId"],
+    "Properties": {
+      "Application": "MyApp"
+    }
+  }
+}
+```
+
+## Pattern 2: Correlation ID Middleware
+
+```csharp
+public class RequestContextLoggingMiddleware
+{
+    private readonly RequestDelegate _next;
+    private const string CorrelationHeaderName = "X-Correlation-Id";
+
+    public RequestContextLoggingMiddleware(RequestDelegate next)
+    {
+        _next = next;
+    }
+
+    public async Task Invoke(HttpContext httpContext)
+    {
+        var correlationId = GetCorrelationId(httpContext);
+        
+        // Add to response headers
+        httpContext.Response.OnStarting(() =>
+        {
+            httpContext.Response.Headers[CorrelationHeaderName] = correlationId;
+            return Task.CompletedTask;
+        });
+
+        using (LogContext.PushProperty("CorrelationId", correlationId))
+        using (LogContext.PushProperty("RequestPath", httpContext.Request.Path))
+        using (LogContext.PushProperty("RequestMethod", httpContext.Request.Method))
+        {
+            await _next.Invoke(httpContext);
+        }
+    }
+
+    private static string GetCorrelationId(HttpContext httpContext)
+    {
+        httpContext.Request.Headers.TryGetValue(
+            CorrelationHeaderName, out var correlationId);
+
+        return correlationId.FirstOrDefault() ?? httpContext.TraceIdentifier;
+    }
+}
+
+// Extension method for easy registration
+public static class RequestContextLoggingExtensions
+{
+    public static IApplicationBuilder UseRequestContextLogging(
+        this IApplicationBuilder app)
+    {
+        return app.UseMiddleware<RequestContextLoggingMiddleware>();
+    }
+}
+```
+
+### Registration
+
+```csharp
+// Program.cs
+var app = builder.Build();
+
+// Place early in pipeline
+app.UseRequestContextLogging();
+app.UseSerilogRequestLogging(); // Logs each request
+```
+
+## Pattern 3: Request Logging with Serilog
+
+```csharp
+// Program.cs
+app.UseSerilogRequestLogging(options =>
+{
+    options.EnrichDiagnosticContext = (diagnosticContext, httpContext) =>
+    {
+        diagnosticContext.Set("UserId", httpContext.User.Identity?.Name ?? "anonymous");
+        diagnosticContext.Set("ClientIp", httpContext.Connection.RemoteIpAddress?.ToString());
+        diagnosticContext.Set("UserAgent", httpContext.Request.Headers["User-Agent"].ToString());
+    };
+    
+    options.GetLevel = (httpContext, elapsed, ex) =>
+    {
+        // Log 5xx as Error, slow requests as Warning
+        if (ex != null || httpContext.Response.StatusCode > 499)
+            return LogEventLevel.Error;
+        
+        if (elapsed > 1000)
+            return LogEventLevel.Warning;
+        
+        return LogEventLevel.Information;
+    };
 });
 ```
 
-**Shibboleth**: An expert sets up redaction at logger initialization, not as a reminder comment. Redaction must be structural, not ad-hoc.
+### Custom Request Logging (PageModel)
 
----
-
-### Anti-Pattern 2: Unstructured String Logs Instead of Structured JSON
-
-**Novice thinking**: `logger.info('User ' + userId + ' purchased ' + productId + ' for $' + amount)`
-
-**Why wrong**: You cannot filter, aggregate, or alert on string-interpolated data in any log aggregator. A Grafana query for `amount > 1000` requires `amount` to be a numeric field, not embedded in a sentence. String logs are write-only — you can read them but not query them at scale.
-
-**Impact**: Your 10 million daily log lines become unsearchable. MTTR (mean time to recovery) during incidents doubles because engineers grep through strings instead of filtering structured fields.
-
-**Fix:**
-```typescript
-// Bad: string log — amount is buried in text
-logger.info(`User ${userId} purchased ${productId} for $${amount}`);
-
-// Good: structured — every field is queryable
-logger.info({ userId, productId, amountDollars: amount / 100 }, 'purchase_completed');
-```
-
-**Consistent event naming**: Use `snake_case` verb-noun event names (`payment_processed`, `user_signed_up`, `order_failed`) as the message string. This creates a stable vocabulary for dashboards and alerts.
-
-**Shibboleth**: The log message string is for humans scanning log tails. All queryable data lives in structured fields. A logger that produces `{}` as its output shape is better than one that produces readable strings.
-
----
-
-### Anti-Pattern 3: Log-and-Throw (Duplicate Log Entries)
-
-**Novice thinking**: Log the error, then re-throw so the caller also knows about it.
-
-```typescript
-// BAD: log-and-throw
-async function processPayment(orderId: string) {
-  try {
-    return await chargeCard(orderId);
-  } catch (err) {
-    logger.error({ err, orderId }, 'Payment failed'); // Logged here
-    throw err; // And the caller logs it again
-  }
-}
-
-async function handleCheckout(req, res) {
-  try {
-    await processPayment(req.body.orderId);
-  } catch (err) {
-    logger.error({ err }, 'Checkout failed'); // Same error logged twice
-    res.status(500).json({ error: 'Checkout failed' });
-  }
+```csharp
+public class OrderDetailsModel(ILogger<OrderDetailsModel> logger) : PageModel
+{
+    public async Task OnGetAsync(Guid orderId)
+    {
+        // Push contextual properties
+        using (logger.BeginScope(new Dictionary<string, object>
+        {
+            ["OrderId"] = orderId,
+            ["UserId"] = User.Identity?.Name ?? "anonymous"
+        }))
+        {
+            logger.LogInformation("Loading order details");
+            
+            try
+            {
+                var order = await _orderService.GetAsync(orderId);
+                
+                if (order == null)
+                {
+                    logger.LogWarning("Order not found");
+                    return NotFound();
+                }
+                
+                logger.LogInformation("Order loaded successfully");
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to load order");
+                throw;
+            }
+        }
+    }
 }
 ```
 
-**Why wrong**: Every error appears 2-5 times in your logs depending on call depth. Alerting on error count becomes unreliable. Incident review is confusing — engineers think there were multiple failures. Log volume costs money (Datadog charges per ingested GB).
+## Pattern 4: MediatR Pipeline Logging
 
-**Fix — Log only at the boundary where you handle the error:**
-```typescript
-// Good: log only where you decide what to do with the error
-async function processPayment(orderId: string) {
-  // No try-catch: let errors propagate naturally
-  return await chargeCard(orderId);
+```csharp
+public class RequestLoggingBehavior<TRequest, TResponse>(ILogger<RequestLoggingBehavior<TRequest, TResponse>> logger)
+    : IPipelineBehavior<TRequest, TResponse>
+    where TRequest : IRequest<TResponse>
+{
+    private static readonly string RequestName = typeof(TRequest).Name;
+    private static readonly TimeSpan SlowRequestThreshold = TimeSpan.FromMilliseconds(500);
+
+    public async Task<TResponse> Handle(
+        TRequest request,
+        RequestHandlerDelegate<TResponse> next,
+        CancellationToken cancellationToken)
+    {
+        logger.LogInformation("Handling {RequestName}", RequestName);
+
+        var stopwatch = Stopwatch.StartNew();
+
+        try
+        {
+            var response = await next(cancellationToken);
+
+            stopwatch.Stop();
+            var elapsed = stopwatch.Elapsed;
+
+            if (elapsed > SlowRequestThreshold)
+            {
+                logger.LogWarning(
+                    "Handled {RequestName} successfully in {ElapsedMs}ms (exceeds {ThresholdMs}ms threshold)",
+                    RequestName,
+                    elapsed.TotalMilliseconds,
+                    SlowRequestThreshold.TotalMilliseconds);
+            }
+            else
+            {
+                logger.LogInformation(
+                    "Handled {RequestName} successfully in {ElapsedMs}ms",
+                    RequestName,
+                    elapsed.TotalMilliseconds);
+            }
+
+            return response;
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+
+            logger.LogError(
+                ex,
+                "Error handling {RequestName} after {ElapsedMs}ms",
+                RequestName,
+                stopwatch.Elapsed.TotalMilliseconds);
+
+            throw;
+        }
+    }
+}
+```
+
+### Registration
+
+```csharp
+builder.Services.AddMediatR(cfg =>
+{
+    cfg.RegisterServicesFromAssemblyContaining<Program>();
+    cfg.AddBehavior(typeof(IPipelineBehavior<,>), typeof(RequestLoggingBehavior<,>));
+});
+```
+
+## Pattern 5: Health Checks
+
+### Basic Configuration
+
+```csharp
+// Program.cs
+builder.Services.AddHealthChecks()
+    .AddDbContextCheck<AppDbContext>(
+        name: "database",
+        tags: new[] { "db", "critical" })
+    .AddCheck<EmailServiceHealthCheck>(
+        name: "email-service",
+        tags: new[] { "external", "email" })
+    .AddRedis(
+        name: "redis",
+        tags: new[] { "cache", "distributed" });
+
+var app = builder.Build();
+
+// Simple health endpoint
+app.MapHealthChecks("/up");
+
+// Detailed health with authentication
+app.MapHealthChecks("/health", new HealthCheckOptions
+{
+    ResponseWriter = HealthCheckResponseWriter.WriteResponse,
+    AllowCachingResponses = false
+}).RequireAuthorization("HealthCheckPolicy");
+```
+
+### Custom Health Check
+
+```csharp
+public class EmailServiceHealthCheck(IEmailServiceAgent emailService) : IHealthCheck
+{
+    public async Task<HealthCheckResult> CheckHealthAsync(
+        HealthCheckContext context,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var canConnect = await emailService.PingAsync(cancellationToken);
+            
+            if (canConnect)
+            {
+                return HealthCheckResult.Healthy("Email service is accessible");
+            }
+            
+            return HealthCheckResult.Unhealthy("Cannot connect to email service");
+        }
+        catch (Exception ex)
+        {
+            return HealthCheckResult.Unhealthy(
+                "Email service health check failed", ex);
+        }
+    }
+}
+```
+
+### Custom Response Writer
+
+```csharp
+public static class HealthCheckResponseWriter
+{
+    public static Task WriteResponse(
+        HttpContext context, 
+        HealthReport report)
+    {
+        context.Response.ContentType = "application/json";
+
+        var response = new
+        {
+            Status = report.Status.ToString(),
+            TotalDuration = report.TotalDuration.TotalMilliseconds,
+            Checks = report.Entries.Select(e => new
+            {
+                Name = e.Key,
+                Status = e.Value.Status.ToString(),
+                Duration = e.Value.Duration.TotalMilliseconds,
+                Exception = e.Value.Exception?.Message,
+                Data = e.Value.Data
+            })
+        };
+
+        return context.Response.WriteAsJsonAsync(response);
+    }
+}
+```
+
+## Pattern 6: LoggerMessage Pattern (High Performance)
+
+For hot paths, use compile-time logging to avoid string interpolation overhead.
+
+```csharp
+public static partial class LoggerMessages
+{
+    // Information
+    [LoggerMessage(
+        EventId = 1001,
+        Level = LogLevel.Information,
+        Message = "User {UserId} signed up successfully")]
+    public static partial void UserSignedUp(ILogger logger, string userId);
+
+    // Warning
+    [LoggerMessage(
+        EventId = 2001,
+        Level = LogLevel.Warning,
+        Message = "Slow database query detected: {QueryName} took {ElapsedMs}ms")]
+    public static partial void SlowQueryDetected(
+        ILogger logger, string queryName, long elapsedMs);
+
+    // Error
+    [LoggerMessage(
+        EventId = 3001,
+        Level = LogLevel.Error,
+        Message = "Failed to send email to {EmailAddress}")]
+    public static partial void EmailSendFailed(
+        ILogger logger, Exception ex, string emailAddress);
+
+    // With scopes
+    [LoggerMessage(
+        EventId = 1002,
+        Level = LogLevel.Information,
+        Message = "Order {OrderId} processed")]
+    public static partial void OrderProcessed(ILogger logger, Guid orderId);
 }
 
-async function handleCheckout(req, res) {
-  try {
-    await processPayment(req.body.orderId);
-    res.json({ success: true });
-  } catch (err) {
-    // One log, at the boundary where we're deciding to return 500
-    logger.error({ err, orderId: req.body.orderId }, 'checkout_failed');
-    res.status(500).json({ error: 'Checkout failed' });
-  }
+// Usage
+public class SignUpHandler(ILogger<SignUpHandler> logger)
+{
+    public async Task<SignUpResponse> Handle(SignUpRequest request)
+    {
+        // ... process signup ...
+        
+        LoggerMessages.UserSignedUp(logger, user.Id);
+        
+        return new SignUpResponse { Success = true };
+    }
 }
 ```
 
-**Rule**: Log where you handle. Don't log where you propagate. The call stack in the error object already tells you where it originated.
+## Pattern 7: OpenTelemetry Integration
 
-**Shibboleth**: If you see the same `traceId` appear in more than two error log lines for a single request, you have a log-and-throw chain somewhere.
+### Configuration
 
-## Quality Checklist
+```csharp
+// NuGet: OpenTelemetry.Extensions.Hosting, OpenTelemetry.Instrumentation.AspNetCore
 
+builder.Services.AddOpenTelemetry()
+    .WithTracing(tracing =>
+    {
+        tracing
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddSource("MyApp") // Custom activity source
+            .AddOtlpExporter(options =>
+            {
+                options.Endpoint = new Uri("http://localhost:4317");
+            });
+    })
+    .WithMetrics(metrics =>
+    {
+        metrics
+            .AddAspNetCoreInstrumentation()
+            .AddRuntimeInstrumentation()
+            .AddPrometheusExporter();
+    });
+
+var app = builder.Build();
+app.UseOpenTelemetryPrometheusScrapingEndpoint();
 ```
-[ ] All log lines are JSON (no string concatenation)
-[ ] Log level strategy documented: what goes at each level
-[ ] PII/secrets redacted at logger config level, not call site
-[ ] Correlation IDs propagated on all outbound HTTP calls
-[ ] OTel SDK initialized before any other imports
-[ ] Error logs include the error object (not just message)
-[ ] No log-and-throw patterns in error handling
-[ ] DEBUG logs use conditional guards or sampling
-[ ] SLI/SLO defined for each critical user journey
-[ ] Alert routing: notify vs page threshold documented
-[ ] Runbook linked from every paging alert
-[ ] Log retention policy set (cost vs compliance)
+
+### Custom Activities
+
+```csharp
+public class OrderProcessingService
+{
+    private static readonly ActivitySource ActivitySource = new("MyApp.Orders");
+
+    public async Task ProcessOrderAsync(Order order)
+    {
+        using var activity = ActivitySource.StartActivity("ProcessOrder");
+        activity?.SetTag("order.id", order.Id);
+        activity?.SetTag("order.total", order.Total);
+
+        try
+        {
+            activity?.AddEvent(new ActivityEvent("ValidatingOrder"));
+            await ValidateOrderAsync(order);
+
+            activity?.AddEvent(new ActivityEvent("ChargingPayment"));
+            await ChargePaymentAsync(order);
+
+            activity?.AddEvent(new ActivityEvent("SendingConfirmation"));
+            await SendConfirmationAsync(order);
+
+            activity?.SetStatus(ActivityStatusCode.Ok);
+        }
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
+    }
+}
 ```
 
-## Output Artifacts
+## Pattern 8: Razor Pages Error Logging
 
-1. **Logger configuration** — Pino/Winston/structlog setup with redaction rules
-2. **OTel bootstrap file** — SDK init with auto-instrumentation
-3. **Correlation middleware** — AsyncLocalStorage request context
-4. **Prometheus metrics module** — Counter/histogram/gauge definitions
-5. **Grafana dashboard JSON** — Four golden signals panels
-6. **Alertmanager rules YAML** — SLO-based alert definitions
+```csharp
+[ResponseCache(Duration = 0, Location = ResponseCacheLocation.None, NoStore = true)]
+[IgnoreAntiforgeryToken]
+public class ErrorModel(ILogger<ErrorModel> logger) : PageModel
+{
+    public string? RequestId { get; set; }
+    public bool ShowRequestId => !string.IsNullOrEmpty(RequestId);
+    public string? ErrorMessage { get; set; }
+
+    public void OnGet()
+    {
+        RequestId = Activity.Current?.Id ?? HttpContext.TraceIdentifier;
+        
+        // Log the error that brought us here
+        var exceptionHandlerPathFeature = HttpContext.Features.Get<IExceptionHandlerPathFeature>();
+        
+        if (exceptionHandlerPathFeature?.Error != null)
+        {
+            var ex = exceptionHandlerPathFeature.Error;
+            var path = exceptionHandlerPathFeature.Path;
+            
+            logger.LogError(ex, 
+                "Unhandled exception at {Path}. RequestId: {RequestId}", 
+                path, RequestId);
+            
+            // Only show details in development
+            if (HttpContext.RequestServices.GetRequiredService<IWebHostEnvironment>().IsDevelopment())
+            {
+                ErrorMessage = ex.ToString();
+            }
+        }
+    }
+}
+```
+
+## Anti-Patterns
+
+### Static Logger Access
+
+```csharp
+// ❌ BAD: Static logger access
+public class OrderService
+{
+    private static readonly Logger Logger = Log.ForContext<OrderService>();
+}
+
+// ✅ GOOD: Inject ILogger<T>
+public class OrderService(ILogger<OrderService> logger)
+{
+}
+```
+
+### String Interpolation in Logs
+
+```csharp
+// ❌ BAD: String interpolation evaluated even if log level is disabled
+_logger.LogInformation($"Processing order {orderId} for user {userId}");
+
+// ✅ GOOD: Structured logging with parameters
+_logger.LogInformation("Processing order {OrderId} for user {UserId}", orderId, userId);
+
+// ✅ BETTER: Use LoggerMessage for hot paths
+[LoggerMessage(EventId = 1001, Level = LogLevel.Information, Message = "Processing order {OrderId} for user {UserId}")]
+public static partial void ProcessingOrder(ILogger logger, Guid orderId, string userId);
+```
+
+### Catching and Swallowing Exceptions
+
+```csharp
+// ❌ BAD: Silent failures
+try
+{
+    await _service.DoWorkAsync();
+}
+catch (Exception ex)
+{
+    // Nothing logged!
+}
+
+// ✅ GOOD: Always log exceptions
+catch (Exception ex)
+{
+    _logger.LogError(ex, "Failed to complete work");
+    throw; // Re-throw if you can't handle it
+}
+```
+
+## References
+
+- Serilog: https://serilog.net/
+- Serilog.AspNetCore: https://github.com/serilog/serilog-aspnetcore
+- Health Checks: https://learn.microsoft.com/en-us/aspnet/core/host-and-deploy/health-checks
+- OpenTelemetry: https://opentelemetry.io/docs/instrumentation/net/
+- LoggerMessage Source Generator: https://learn.microsoft.com/en-us/dotnet/core/extensions/logger-message-generator
