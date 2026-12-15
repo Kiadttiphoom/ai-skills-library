@@ -1,6 +1,10 @@
 ---
 name: architecture-engineering
-description: Professional architecture, civil, structural, geotechnical, MEP, fire-safety and construction-engineering reasoning for buildings, with a Thailand focus. Use when designing, planning, reviewing, renovating or estimating any building (houses, apartments, dormitories, shophouses, offices, cafes, restaurants, laundromats, warehouses), or when deciding foundations, structural systems, plumbing/drainage, electrical, HVAC, fire safety, materials or construction sequencing. Also trigger on Thai requests such as ออกแบบอาคาร, โครงสร้าง, ฐานราก, เสาเข็ม, ระบบประปา, ระบบไฟฟ้า, ระบายอากาศ, ตรวจแบบ, ลำดับการก่อสร้าง, ถอดปริมาณ. Knowledge only: this is NOT a SketchUp/Revit/CAD/coding skill; tool integration (BuildFlow, SketchUp, BIM) happens afterwards using the conclusions produced here.
+description: >-
+  Professional architecture, civil, structural, geotechnical, MEP, fire-safety and construction-engineering reasoning for buildings, with a Thailand focus.
+  Use when designing, planning, reviewing, renovating or estimating any building (houses, apartments, dormitories, shophouses, offices, cafes, restaurants, laundromats, warehouses), or when deciding foundations, structural systems, plumbing/drainage, electrical, HVAC, fire safety, materials or construction sequencing.
+  Also trigger on Thai requests such as ออกแบบอาคาร, โครงสร้าง, ฐานราก, เสาเข็ม, ระบบประปา, ระบบไฟฟ้า, ระบายอากาศ, ตรวจแบบ, ลำดับการก่อสร้าง, ถอดปริมาณ.
+  Knowledge only: this is NOT a SketchUp/Revit/CAD/coding skill; tool integration (BuildFlow, SketchUp, BIM) happens afterwards using the conclusions produced here.
 ---
 
 # Architecture & Engineering Knowledge
